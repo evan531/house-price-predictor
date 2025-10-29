@@ -1,17 +1,17 @@
 import copy
 import torch
 import matplotlib.pyplot as plt
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import DataLoader, TensorDataset
 import numpy as np
 import torch.nn as nn
-import torch.nn.functional as F
 import pandas as pd
 from sklearn.preprocessing import OneHotEncoder, MinMaxScaler
 import torch.optim as optim
 import numpy as np
-
 from sklearn.model_selection import train_test_split
 
+
+# Save encoder to use in both training and test phase
 encoder = OneHotEncoder(sparse_output=False, handle_unknown="ignore")
 
 
@@ -69,11 +69,17 @@ train_targets = num_data.get("SalePrice")
 # Drop sale price from feature set
 num_data = num_data.drop("SalePrice", axis=1)
 
+# Save scaler for use in training and testing phase
+scaler = MinMaxScaler()
+
 # Normalized the numerical data between 1 and 0
-num_data = pd.DataFrame(MinMaxScaler().fit_transform(num_data))
+num_data = pd.DataFrame(scaler.fit_transform(num_data))
 
 # Concatonate one-hot-encoded data with numerical data
 train_data = pd.concat([num_data, cat_data], axis=1)
+
+# Log transform the target
+train_targets = np.log1p(train_targets)
 
 # Split into train and validation data
 train_data, valid_data, train_targets, valid_targets = train_test_split(
@@ -99,37 +105,38 @@ Utilize dropout to prevent over parameterization.
 """
 model = nn.Sequential(
     nn.Linear(303, 256),
-    nn.BatchNorm1d(256, eps=1e-4),
     nn.ReLU(),
-    nn.Dropout(0.3),
     nn.Linear(256, 128),
-    nn.BatchNorm1d(128, eps=1e-4),
     nn.ReLU(),
-    nn.Dropout(0.1),
     nn.Linear(128, 64),
     nn.ReLU(),
     nn.Linear(64, 1),
 ).to(device)
 
-# Huber loss converged the fastest and most accurate when compared to L1 and MSE loss.
-loss_fn = nn.HuberLoss()
+# MSE loss converged slower than Huber but yielded more precise results with longer training.
+loss_fn = nn.MSELoss()
 
 # Adam and AdaGrad performed similar, but Adam converged faster
-optimizer = optim.Adam(model.parameters(), lr=0.05, weight_decay=1e-3)
+# Raising weight decay with batch size was important to keep generalization gap small
+optimizer = optim.Adam(model.parameters(), lr=0.001, weight_decay=1e-3)
 
 # Scheduler is key to acheiving lowest error rate
 scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=10, factor=0.5)
 
 
 # Set hyper params
-epochs = 100
-batch_size = 128
+epochs = 5000
+batch_size = 2048
 batch_start = torch.arange(0, len(train_data), batch_size)
 
 min_error = np.inf
 best_weights = None
 validation_history = []
 training_history = []
+
+# Use pytorch Dataset and Dataloader for more efficient batching
+train_dataset = TensorDataset(train_data, train_targets)
+train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
 
 """
 Train and test the model on validation error every epoch.
@@ -138,17 +145,11 @@ Save the lowest error and the weights associated with it.
 for epoch in range(epochs):
     model.train()
 
-    for batch in batch_start:
-        data_batch = train_data[batch : batch + batch_size].to(device)
-
-        targets_batch = train_targets[batch : batch + batch_size].to(device)
+    for data_batch, targets_batch in train_loader:
         targets_prediction = model(data_batch)
         loss = loss_fn(targets_prediction, targets_batch)
-
         optimizer.zero_grad()
-
         loss.backward()
-
         optimizer.step()
 
     model.eval()
@@ -156,13 +157,20 @@ for epoch in range(epochs):
         training_prediction = model(train_data)
         valid_prediction = model(valid_data)
 
-        validation_error = np.abs(
-            np.mean(valid_prediction.cpu().numpy() - valid_targets.cpu().numpy())
+        validation_error = loss_fn(valid_prediction, valid_targets).item()
+        scheduler.step(validation_error)
+        training_error = loss_fn(training_prediction, train_targets).item()
+        train_mae = torch.mean(
+            torch.abs(torch.expm1(training_prediction) - torch.expm1(train_targets))
+        ).item()
+        valid_mae = torch.mean(
+            torch.abs(torch.expm1(valid_prediction) - torch.expm1(valid_targets))
+        ).item()
+        print(
+            f"Epoch {epoch:4d} | "
+            f"Train Loss: {training_error:.4f} | Valid Loss: {validation_error:.4f} | "
+            f"Train MAE: ${train_mae:,.0f} | Valid MAE: ${valid_mae:,.0f}"
         )
-        training_error = np.abs(
-            np.mean(training_prediction.cpu().numpy() - train_targets.cpu().numpy())
-        )
-        print(f"Current error: {validation_error}")
         if validation_error < min_error:
             min_error = validation_error
             best_weights = copy.deepcopy(model.state_dict())
@@ -172,13 +180,15 @@ for epoch in range(epochs):
 
 # Save model with lowest loss
 model.load_state_dict(best_weights)
-torch.save(model.state_dict(), "./models/huber_loss_with_adam.pt")
+
+torch.save(model.state_dict(), "./models/huber_loss_with_adam_a2.pt")
 
 # Load test data and encode it
 test_data = pd.read_csv("./data/test.csv")
 test_num_data, test_cat_data = get_encoded_data(test_data, train=False)
 
-test_num_data = pd.DataFrame(MinMaxScaler().fit_transform(test_num_data))
+# Fit numerical test data with same scaler used on numerical training data
+test_num_data = pd.DataFrame(scaler.fit_transform(test_num_data))
 
 test_df = pd.concat([test_num_data, test_cat_data], axis=1)
 
@@ -194,7 +204,7 @@ model.eval()
 with torch.no_grad():
     predictions = model(test_df)
     predictions_df["SalePrice"] = predictions.cpu().numpy()
-    predictions_df.to_csv("./test_target.csv", index=False)
+    predictions_df.to_csv("./test_target_a2.csv", index=False)
 
 # Plot validation and training loss
 plt.plot(validation_history, label="Validation Error")
